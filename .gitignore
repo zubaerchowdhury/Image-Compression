@@ -222,3 +222,7 @@ __marimo__/
 # img-comp-algo project: local virtual environment and generated results
 img-comp-algo/
 output/
+
+# folder metadata that macOS and Windows create
+.DS_Store
+Thumbs.db

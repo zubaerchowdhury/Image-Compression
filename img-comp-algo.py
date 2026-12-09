@@ -31,6 +31,12 @@ that keeps the input file's extension:
     .tif / .tiff   a TIFF whose single strip holds the stream (Compression = 7, "JPEG")
     .bmp           a BMP whose pixel block holds the stream (biCompression = 4, "BI_JPEG")
 
+Every result is written to the "output" folder next to this file; a result with the same
+name left there by an earlier run is replaced, never duplicated. The .jpg and .tif results
+open in ordinary image viewers. The .bmp result is valid under the BMP specification, but
+ordinary viewers cannot open a BMP that holds JPEG data: this program can, and it saves a
+normal PNG picture of the decoded result beside it.
+
 A second mode, "8bit-quant", re-quantises 16-bit TIFFs to 8-bit TIFFs.
 
 Terminal use
@@ -47,34 +53,117 @@ import argparse
 import array
 import heapq
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import tifffile
-from PIL import Image
+from PIL import Image, ImageOps
 
 # %% Settings
 # One path string works on Windows, macOS and Linux: use forward slashes and keep
 # it relative to this file, so the project can live in any folder on any machine.
+# A full Windows path needs an r in front so that its back slashes stay as typed:
+#     IMAGE_PATH = r"C:\Users\me\Pictures\scan.tif"
 IMAGE_PATH = "Assets/alo_visible.bmp"
 MODE = "compress"            # "compress"  or  "8bit-quant"
 QUALITY = 50                 # 1 (tiny file, blocky) ... 100 (large file, near-lossless)
-OUTPUT_DIR = "output"        # results are written here, next to this file
+OUTPUT_DIR = "output"        # results are written here, next to this file; same names are overwritten
 STRETCH_16_TO_8 = False      # 8bit-quant: True stretches the 0.1..99.9 percentile range to 0..255
 VERIFY = True                # compress: decode the result again, report PSNR, write a PNG preview
 
-BASE_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+# The project folder. The script knows where it is saved. A notebook does not, so there it is
+# the notebook's folder as VS Code reports it, or the folder Jupyter starts the notebook in.
+if "__file__" in globals():
+    BASE_DIR = Path(__file__).resolve().parent
+elif "__vsc_ipynb_file__" in globals():
+    BASE_DIR = Path(globals()["__vsc_ipynb_file__"]).resolve().parent
+else:
+    BASE_DIR = Path.cwd()
 SUPPORTED = {".tif": "tif", ".tiff": "tif", ".jpg": "jpg", ".jpeg": "jpg", ".bmp": "bmp"}
 
 # %% Loading images
-# resolves a path string (forward or back slashes) relative to this file's folder
+LFS_POINTER_START = b"version https://git-lfs.github.com/spec/v1"    # how every Git LFS placeholder file begins
+LFS_HELP = """{name} is a Git LFS placeholder, not the image itself, and it could not be downloaded automatically
+({reason}).
+The test images are stored with Git LFS. To get them:
+  1. install Git LFS from https://git-lfs.com
+       macOS:    brew install git-lfs
+       Windows:  winget install GitHub.GitLFS    (Git for Windows usually includes it already)
+  2. in a terminal, inside the project folder, run
+       git lfs install
+       git lfs pull
+A ZIP download from GitHub holds only placeholders as well: clone the repository with git instead."""
+
+
+# resolves a path string (forward or back slashes, optional quotes) relative to this file's folder
 def resolve_path(path_str):
-    path = Path(str(path_str).replace("\\", "/")).expanduser()
+    if isinstance(path_str, Path):
+        path = path_str
+    else:
+        text = str(path_str).strip()
+        if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
+            text = text[1:-1]                 # Windows "Copy as path" wraps the path in quotes
+        path = Path(text.replace("\\", "/"))
+    path = path.expanduser()
     if not path.is_absolute():
         path = BASE_DIR / path
     return path
+
+
+# shortens a path inside the project folder to its relative form, which reads the same on every computer
+def short_path(path):
+    path = Path(path)
+    return str(path.relative_to(BASE_DIR)) if path.is_relative_to(BASE_DIR) else str(path)
+
+
+# tells whether a file is a Git LFS placeholder (a few lines of text) instead of the real image
+def is_lfs_pointer(path):
+    with open(path, "rb") as f:
+        return f.read(len(LFS_POINTER_START)) == LFS_POINTER_START
+
+
+# runs one git command inside `folder`; returns the finished process, or None when git is not installed
+def run_git(folder, *args):
+    try:
+        return subprocess.run(["git", "-C", str(folder), *args], capture_output=True,
+                              encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+# makes sure an image is real data: a Git LFS placeholder is downloaded with `git lfs pull`, or explained
+def fetch_lfs_file(path):
+    if not is_lfs_pointer(path):
+        return
+    print(f"  {path.name} is a Git LFS placeholder; downloading the real image with git lfs ...")
+    reason = "git is not installed, or this folder is not a git clone"
+    where = run_git(path.parent, "rev-parse", "--show-prefix")       # the folder's place inside the clone
+    if where is not None and where.returncode == 0:
+        version = run_git(path.parent, "lfs", "version")             # git has no "lfs" command without Git LFS
+        if version is None or version.returncode != 0:
+            reason = "Git LFS is not installed"
+        else:
+            run_git(path.parent, "lfs", "install", "--local")        # switches Git LFS on for this clone only
+            pull = run_git(path.parent, "lfs", "pull", "--include", where.stdout.strip() + path.name)
+            lines = (pull.stderr.strip() or pull.stdout.strip() or "git lfs pull downloaded nothing").splitlines()
+            reason = lines[-1].strip()
+    if is_lfs_pointer(path):
+        raise RuntimeError(LFS_HELP.format(name=path.name, reason=reason))
+
+
+# checks that an input exists, has a supported extension and is real data; returns "tif", "jpg" or "bmp"
+def check_input(path):
+    if not path.is_file():
+        problem = "is a folder, not a file" if path.is_dir() else "does not exist"
+        raise FileNotFoundError(f"{path} {problem} (relative paths start at {BASE_DIR})")
+    kind = SUPPORTED.get(path.suffix.lower())
+    if kind is None:
+        raise ValueError(f"{path.name}: only {', '.join(SUPPORTED)} files are supported")
+    fetch_lfs_file(path)
+    return kind
 
 
 # reads a TIFF with tifffile and reduces it to one page shaped (H, W) or (H, W, 3)
@@ -96,9 +185,7 @@ def load_tiff_array(path):
 # loads a .tif/.jpg/.bmp file as a numpy array shaped (H, W) grey or (H, W, 3) RGB
 def load_image(path):
     path = resolve_path(path)
-    kind = SUPPORTED.get(path.suffix.lower())
-    if kind is None:
-        raise ValueError(f"{path.name}: only {', '.join(SUPPORTED)} files are supported")
+    kind = check_input(path)
     if kind == "tif":
         stream = tiff_extract_jpeg(path)                 # a file this program wrote earlier?
         return decompress_image(stream) if stream is not None else load_tiff_array(path)
@@ -107,6 +194,7 @@ def load_image(path):
         if stream is not None:
             return decompress_image(stream)
     img = Image.open(path)
+    img = ImageOps.exif_transpose(img)                   # phone photos: turn the pixels upright as their EXIF tag asks
     if img.mode not in ("L", "RGB"):
         img = img.convert("L" if img.mode in ("1", "LA", "I", "I;16", "F") else "RGB")
     return np.asarray(img)
@@ -565,14 +653,17 @@ def bmp_extract_jpeg(path):
         return f.read(size) if size else f.read()
 
 # %% The encoder
-# runs the whole pipeline on an 8-bit image array and returns a complete baseline JPEG byte stream
-def compress_image(image, quality=50):
+# runs the whole pipeline on an 8-bit image array and returns a complete baseline JPEG byte stream;
+# `tables` swaps in other (luma, chroma) quantisation tables, which is how section 24 of the notebook tests the standard ones
+def compress_image(image, quality=50, tables=None):
     image = np.asarray(image)
     if image.dtype != np.uint8:
         image = quantize_16_to_8(image)
     height, width = image.shape[:2]
+    if max(height, width) > 65535:
+        raise ValueError(f"{width} x {height} pixels is too large: a JPEG frame holds at most 65,535 per side")
     color = image.ndim == 3
-    luma_q, chroma_q = quant_tables(quality)
+    luma_q, chroma_q = quant_tables(quality) if tables is None else (np.asarray(t, dtype=np.int32) for t in tables)
     if color:
         y, cb, cr = rgb_to_ycbcr(image)
         planes = [(pad_plane(y, 16), 0, 2),                                   # (plane, table id, sampling)
@@ -768,16 +859,22 @@ def psnr(a, b):
 def fmt_bytes(n):
     return f"{n:,} bytes"
 
+
+# says how the size changed from input to output: "12.3x smaller" or "1.5x larger"
+def fmt_change(in_size, out_size):
+    ratio = in_size / out_size
+    return f"{ratio:.1f}x smaller" if ratio >= 1 else f"{1 / ratio:.1f}x larger"
+
 # %% Running the two modes
-# compresses one file, writes the smaller same-format file (+ a lossless PNG preview) and prints a report
+# compresses one file into the output folder (same file type, plus a lossless PNG preview) and prints a report
 def run_compress(path, quality=QUALITY, out_dir=OUTPUT_DIR, verify=VERIFY):
     path = resolve_path(path)
     out_dir = resolve_path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    kind = SUPPORTED[path.suffix.lower()]
-    print(f"[compress] {path}")
+    quality = int(np.clip(quality, 1, 100))
+    print(f"[compress] {short_path(path)}")
     started = time.perf_counter()
     image = load_image(path)
+    kind = SUPPORTED[path.suffix.lower()]
     if image.dtype != np.uint8:
         print(f"  {image.dtype} samples -> re-quantised to 8-bit before compression")
         image = quantize_16_to_8(image)
@@ -790,24 +887,24 @@ def run_compress(path, quality=QUALITY, out_dir=OUTPUT_DIR, verify=VERIFY):
         payload, note = wrap_tiff(stream, width, height, color), "TIFF, Compression=7 (JPEG) strip"
     else:
         payload, note = wrap_bmp(stream, width, height), "BMP, BI_JPEG pixel block"
+    out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{path.stem}_q{quality}{path.suffix}"
-    out_path.write_bytes(payload)
+    out_path.write_bytes(payload)                    # replaces a result of the same name from an earlier run
     elapsed = time.perf_counter() - started
     in_size = path.stat().st_size
-    raw_size = image.size
     print(f"  input : {width} x {height} {'RGB' if color else 'grey'}, {fmt_bytes(in_size)} on disk"
-          f" ({fmt_bytes(raw_size)} as raw 8-bit pixels)")
-    print(f"  output: {out_path.relative_to(BASE_DIR) if out_path.is_relative_to(BASE_DIR) else out_path}"
-          f"  [{note}]  {fmt_bytes(len(payload))}")
-    print(f"          {in_size / len(payload):.1f}x smaller than the input file,"
-          f" {8 * len(payload) / raw_size:.2f} bits per pixel, quality {quality}, {elapsed:.1f} s")
+          f" ({fmt_bytes(image.size)} as raw 8-bit pixels)")
+    print(f"  output: {short_path(out_path)}  [{note}]  {fmt_bytes(len(payload))}")
+    print(f"          {fmt_change(in_size, len(payload))} than the input file,"
+          f" {8 * len(payload) / (height * width):.2f} bits per pixel, quality {quality}, {elapsed:.1f} s")
+    preview = out_dir / f"{path.stem}_q{quality}_{path.suffix[1:]}_decoded.png"
     if kind == "bmp":
-        print("          note: BI_JPEG bitmaps open in this program and a few viewers only; see the PNG preview")
+        print("          note: this .bmp holds JPEG data (BI_JPEG). That is a valid BMP, but ordinary image viewers")
+        print("                cannot open it; this program can" + (f", and {preview.name} shows its contents" if verify else ""))
     if verify:
         started = time.perf_counter()
         decoded = decompress_image(stream)
-        preview = out_dir / f"{path.stem}_q{quality}_decoded.png"
-        Image.fromarray(decoded).save(preview)
+        Image.fromarray(decoded).save(preview)       # an ordinary picture of the decoded result, also overwritten
         print(f"  check : decoded again in {time.perf_counter() - started:.1f} s,"
               f" PSNR {psnr(image, decoded):.2f} dB, preview {preview.name}")
     return out_path
@@ -817,23 +914,25 @@ def run_compress(path, quality=QUALITY, out_dir=OUTPUT_DIR, verify=VERIFY):
 def run_8bit_quant(path, out_dir=OUTPUT_DIR, stretch=STRETCH_16_TO_8):
     path = resolve_path(path)
     out_dir = resolve_path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if SUPPORTED.get(path.suffix.lower()) != "tif":
+    print(f"[8bit-quant] {short_path(path)}")
+    if path.is_file() and SUPPORTED.get(path.suffix.lower()) != "tif":
         raise ValueError(f"{path.name}: 8bit-quant expects a .tif/.tiff input")
-    print(f"[8bit-quant] {path}")
-    arr = load_tiff_array(path)
+    arr = load_image(path)
     if arr.dtype == np.uint8:
         print("  input is already 8-bit; rewriting it unchanged")
     elif arr.dtype != np.uint16:
         print(f"  {arr.dtype} samples: mapping their nominal range to 0..255")
     out = quantize_16_to_8(arr, stretch=stretch)
+    out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{path.stem}_8bit{path.suffix}"
-    tifffile.imwrite(out_path, out, photometric="rgb" if out.ndim == 3 else "minisblack")
+    tifffile.imwrite(out_path, out, photometric="rgb" if out.ndim == 3 else "minisblack")    # overwrites an older result
     in_size, out_size = path.stat().st_size, out_path.stat().st_size
+    low, high = (f"{value:.4g}" if arr.dtype.kind == "f" else str(value) for value in (arr.min(), arr.max()))
     print(f"  input : {arr.shape[1]} x {arr.shape[0]} {'RGB' if arr.ndim == 3 else 'grey'} {arr.dtype},"
-          f" range {arr.min()}..{arr.max()}, {fmt_bytes(in_size)}")
-    print(f"  output: {out_path.name} uint8 ({'percentile-stretched' if stretch else 'full-range'} mapping),"
-          f" {fmt_bytes(out_size)}, {in_size / out_size:.2f}x smaller")
+          f" range {low}..{high}, {fmt_bytes(in_size)}")
+    print(f"  output: {short_path(out_path)}  [uint8, {'percentile-stretched' if stretch else 'full-range'} mapping]"
+          f"  {fmt_bytes(out_size)}")
+    print(f"          {fmt_change(in_size, out_size)} than the input file")
     return out_path
 
 # %% Command line
@@ -861,12 +960,20 @@ def main(argv=None):
         sys.exit(f"not found: {target}")
     if not files:
         sys.exit(f"no supported images in {target}")
+    failed = 0
     for path in files:
-        if args.mode == "8bit-quant":
-            run_8bit_quant(path, args.out, args.stretch)
-        else:
-            run_compress(path, args.quality, args.out, not args.no_verify)
+        try:
+            if args.mode == "8bit-quant":
+                run_8bit_quant(path, args.out, args.stretch)
+            else:
+                run_compress(path, args.quality, args.out, not args.no_verify)
+        except Exception as problem:                 # say which file failed and why, then carry on with the rest
+            failed += 1
+            sys.stdout.flush()
+            print(f"  failed: {path.name}: {type(problem).__name__}: {problem}", file=sys.stderr)
         print()
+    if failed:
+        sys.exit(f"{failed} of {len(files)} file(s) could not be processed")
 
 
 if __name__ == "__main__":
